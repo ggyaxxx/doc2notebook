@@ -65,15 +65,16 @@ async def _add_books_files(client, nb_id: str, books: list[Book], files: dict[st
 
 
 async def _add_books_urls(client, nb_id: str, books: list[Book]) -> tuple[list[str], list[str]]:
-    """Add PDF URLs as URL sources. Uses the single non-blocking
-    AddSourcesAsync call (server fetches PDFs in the background).
+    """Add ingest URLs (PDF for legacy books, SSR HTML page for portal books)
+    as URL sources. Uses the single non-blocking
+    AddSourcesAsync call (server fetches the docs in the background).
 
     NOTE: the ack stubs may carry empty urls, so reconciliation is count-based;
     a short-lived mismatch is expected while rows materialize.
     Returns (queued, failed).
     """
-    urls = [b.pdf_url for b in books if b.pdf_url]
-    missing = [b.slug for b in books if not b.pdf_url]
+    urls = [b.ingest_url for b in books if b.ingest_url]
+    missing = [b.slug for b in books if not b.ingest_url]
     if not urls:
         return [], [b.slug for b in books]
     url_to_slug = {b.pdf_url: b.slug for b in books if b.pdf_url}

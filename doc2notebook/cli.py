@@ -13,17 +13,35 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
-from .docs import Book, Docs, resolve_product
+from .docs import Book, Docs, ProductInfo, resolve_product
 
 app = typer.Typer(
-    help="Build Gemini Notebook notebooks from Red Hat documentation.",
+    help="Build Gemini Notebook notebooks from Red Hat documentation (any product).",
     no_args_is_help=True,
     add_completion=False,
 )
 console = Console()
 log = logging.getLogger("doc2notebook")
 
-DEFAULT_OUT = Path.home() / "doc2notebook" / "downloads"
+DEFAULT_OUT = Path.home() / ".cache" / "doc2notebook" / "downloads"
+
+
+@app.command()
+def products():
+    """List every product documented on docs.redhat.com (slug, name, latest version)."""
+    async def _p() -> list[ProductInfo]:
+        async with Docs() as d:
+            return await d.list_products()
+
+    infos = asyncio.run(_p())
+    table = Table(title=f"{len(infos)} products — https://docs.redhat.com", show_lines=False)
+    table.add_column("slug", style="cyan")
+    table.add_column("name")
+    table.add_column("latest", justify="right")
+    for p in infos:
+        table.add_row(p.slug, p.name, p.latest_version)
+    console.print(table)
+    console.print("[dim]then: doc2notebook versions <slug>  ·  doc2notebook inventory <slug> <version>[/dim]")
 
 
 def _select(books: list[Book], books_arg: str, all_flag: bool) -> list[Book]:
@@ -49,10 +67,11 @@ def _default_name(product: str, version: str) -> str:
 
 
 async def _resolve_only(books: list[Book], workers: int, proxy: str = "") -> list[Book]:
-    """Resolve PDF URLs and keep only books that have one."""
+    """Resolve PDF URLs and keep only books with an ingestable URL
+    (legacy: a whole-book PDF; portal: the SSR HTML page)."""
     async with Docs(workers=workers, proxy=proxy or None) as d:
         await d.resolve_pdfs(books)
-    return [b for b in books if b.pdf_url]
+    return [b for b in books if (b.pdf_url if b.kind == "legacy" else b.html_url)]
 
 
 async def _inventory(product: str, version: str, proxy: str = "") -> tuple[str, str, list[Book]]:
@@ -63,14 +82,15 @@ async def _inventory(product: str, version: str, proxy: str = "") -> tuple[str, 
 async def _download_selected(
     books: list[Book], out: Path, workers: int, proxy: str = ""
 ) -> tuple[list[Path], list[str]]:
+    """Download books: whole-book PDFs (legacy) or markdown of the SSR page
+    (portal books / legacy books without a PDF)."""
     async with Docs(workers=workers, proxy=proxy or None) as d:
-        n = await d.resolve_pdfs(books)
-        if n == 0:
-            console.print("[red]no PDF URLs found — nothing to download[/red]")
-            raise typer.Exit(1)
-        missing = [b.slug for b in books if not b.pdf_url]
-        if missing:
-            console.print(f"[yellow]no PDF found for: {', '.join(missing)}[/yellow]")
+        if any(b.kind == "legacy" for b in books):
+            await d.resolve_pdfs(books)
+        as_md = [b.slug for b in books if not b.pdf_url]
+        if as_md:
+            shown = ", ".join(as_md[:8]) + ("…" if len(as_md) > 8 else "")
+            console.print(f"[yellow]no plain-URL PDF for {len(as_md)} book(s) — downloading as markdown: {shown}[/yellow]")
         done = 0
 
         def cb(i: int, total: int, label: str, path: Path | None) -> None:
@@ -83,6 +103,22 @@ async def _download_selected(
 
 
 @app.command()
+def versions(product: str):
+    """List the versions of a product shown on its docs.redhat.com landing page."""
+    async def _v() -> tuple[str, list[str]]:
+        async with Docs() as d:
+            return await d.list_versions(product)
+
+    name, vs = asyncio.run(_v())
+    if vs:
+        console.print(f"[bold]{name}[/bold] — versions: [cyan]{', '.join(vs)}[/cyan]")
+    else:
+        console.print(f"[bold]{name}[/bold] — no version picker on the landing page.")
+        console.print("[dim]check the latest version with `doc2notebook products`, then probe versions directly, e.g.:[/dim]")
+        console.print(f"[dim]  doc2notebook inventory {resolve_product(product)} <version>[/dim]")
+
+
+@app.command()
 def inventory(product: str, version: str):
     """List all documentation books for a product + version."""
     _, base, books = asyncio.run(_inventory(product, version))
@@ -90,10 +126,11 @@ def inventory(product: str, version: str):
     table.add_column("#", justify="right")
     table.add_column("slug", style="cyan")
     table.add_column("title")
+    table.add_column("type", justify="center")
     for i, b in enumerate(books, 1):
-        table.add_row(str(i), b.slug, b.title)
+        table.add_row(str(i), b.slug, b.title, "html" if b.kind == "portal" else "pdf")
     console.print(table)
-    console.print(f"[dim]select with: doc2notebook download {product} {version} --books slug1,slug2[/dim]")
+    console.print(f"[dim]{len(books)} books — select with: doc2notebook notebook {product} {version} --books slug1,slug2 or --all[/dim]")
 
 
 @app.command()
@@ -106,13 +143,14 @@ def download(
     workers: int = typer.Option(5, help="parallel downloads"),
     proxy: str = typer.Option("", help="egress proxy for docs.redhat.com, e.g. http://host:port"),
 ):
-    """Download whole-book PDFs to a directory."""
+    """Download documentation books to a directory (PDFs for legacy docs,
+    markdown for portal books)."""
     _, _, all_books_ = asyncio.run(_inventory(product, version, proxy))
     sel = _select(all_books_, books, all_books)
     out = out / resolve_product(product) / version
     console.print(f"downloading [bold]{len(sel)}[/bold] books to [cyan]{out}[/cyan] ...")
     paths, failed = asyncio.run(_download_selected(sel, out, workers, proxy))
-    console.print(f"[green]done: {len(paths)} PDFs[/green]")
+    console.print(f"[green]done: {len(paths)} files[/green]")
     if failed:
         console.print(f"[yellow]failed: {', '.join(failed)}[/yellow]")
 
@@ -138,10 +176,14 @@ def notebook(
     if mode == "files":
         out = out / resolve_product(product) / version
         console.print(f"downloading [bold]{len(sel)}[/bold] books to [cyan]{out}[/cyan] ...")
-        paths, failed = asyncio.run(_download_selected(sel, out, workers, proxy))
-        files = {b.slug: out / b.pdf_filename for b in sel if b.pdf_filename and (out / b.pdf_filename).exists()}
+        _, failed = asyncio.run(_download_selected(sel, out, workers, proxy))
+        files = {}
+        for b in sel:
+            p = out / (b.pdf_filename or f"{b.slug}.md")
+            if p.exists():
+                files[b.slug] = p
         if failed:
-            console.print(f"[yellow]skipping (no PDF): {', '.join(failed)}[/yellow]")
+            console.print(f"[yellow]skipping (not downloaded): {', '.join(failed)}[/yellow]")
             sel = [b for b in sel if b.slug in files]
         if not files:
             console.print("[red]nothing downloaded — aborting[/red]")
@@ -149,7 +191,7 @@ def notebook(
     else:
         sel = asyncio.run(_resolve_only(sel, workers, proxy))
         if not sel:
-            console.print("[red]no PDF URLs found — aborting[/red]")
+            console.print("[red]no ingestable sources found — aborting[/red]")
             raise typer.Exit(1)
 
     from .notebook import build_notebooks
